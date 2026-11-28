@@ -193,5 +193,90 @@ class TestSmartCut(unittest.TestCase):
             smartcut.cleanup(temp + [norm_dir])
 
 
+class TestCopySeekPoint(unittest.TestCase):
+    """复制起点必须落在实测的关键帧上（mkv 会把 -ss 退回上一个关键帧）。"""
+
+    def setUp(self):
+        self._read = ffmpeg.read_keyframes
+        self._probe = ffmpeg.copy_seek_start
+        self._encoder = ffmpeg.encoder_for
+        self._bitrate = ffmpeg.estimate_video_bitrate
+        self._keyframes = [0.0, 1.0, 3.0]
+        ffmpeg.read_keyframes = lambda *a, **k: list(self._keyframes)
+        ffmpeg.encoder_for = lambda codec: "libx264"
+        ffmpeg.estimate_video_bitrate = lambda info: 1_000_000
+        self.info = MediaInfo(Path("x.mkv"), 10, 24, 320, 240, 240,
+                              codec="h264", video_bitrate=1_000_000)
+
+    def tearDown(self):
+        ffmpeg.read_keyframes = self._read
+        ffmpeg.copy_seek_start = self._probe
+        ffmpeg.encoder_for = self._encoder
+        ffmpeg.estimate_video_bitrate = self._bitrate
+
+    def _retreat(self, path, t, timeout=30):
+        """模拟 mkv：请求点落在关键帧上会退回**上一个**关键帧。"""
+        return max(k for k in self._keyframes if k < t - 1e-3) \
+            if t > self._keyframes[0] + 1e-3 else self._keyframes[0]
+
+    def test_parse_framemd5_pts(self):
+        self.assertAlmostEqual(
+            ffmpeg.parse_framemd5_pts("#tb 0: 1/1000\n0, 10, 1234, 41, 5, ab\n"),
+            1.234)
+        self.assertAlmostEqual(
+            ffmpeg.parse_framemd5_pts("#tb 0: 1/15360\n0, 10, 15360, 41, 5, ab\n"),
+            1.0)
+        self.assertIsNone(ffmpeg.parse_framemd5_pts(""))
+        self.assertIsNone(ffmpeg.parse_framemd5_pts("#tb 0: 1/1000\n"))
+
+    def test_build_copy_args_zero_based(self):
+        args = ffmpeg.build_copy_args(Path("a.mkv"), self.info, 2.0, 5.5, 3.0,
+                                      Path("o.mkv"))
+        self.assertIn("-copyts", args)
+        self.assertEqual(args[args.index("-ss") + 1], "3.000000")
+        self.assertEqual(args[args.index("-to") + 1], "5.500000")
+        self.assertEqual(args[args.index("-output_ts_offset") + 1], "-2.000000")
+
+    def test_plan_moves_request_past_the_keyframe(self):
+        ffmpeg.copy_seek_start = self._retreat
+        plan = smartcut.plan(Path("x.mkv"), self.info, 0.5, 2.0, Path("o.mp4"),
+                             exact=True)
+        self.assertEqual(plan.mode, "smart")
+        self.assertAlmostEqual(plan.head_end, 1.0, places=3)
+        self.assertGreater(plan.seek, 1.0)     # 请求点被挪到关键帧之后
+        self.assertLess(plan.seek, 3.0)
+
+    def test_plan_encodes_whole_clip_if_keyframe_unreachable(self):
+        ffmpeg.copy_seek_start = lambda path, t, timeout=30: 0.0
+        plan = smartcut.plan(Path("x.mkv"), self.info, 0.5, 2.0, Path("o.mp4"),
+                             exact=True)
+        self.assertEqual(plan.mode, "smart")
+        self.assertAlmostEqual(plan.head_end, 2.0, places=3)  # 整段重编码
+        self.assertAlmostEqual(plan.head_duration, 1.5, places=3)
+        self.assertIsNone(plan.seek)
+
+    def test_in_point_on_keyframe_uses_measured_seek(self):
+        ffmpeg.copy_seek_start = self._retreat
+        plan = smartcut.plan(Path("x.mkv"), self.info, 1.0, 2.0, Path("o.mp4"),
+                             exact=True)
+        self.assertEqual(plan.mode, "copy")
+        self.assertAlmostEqual(plan.start, 1.0, places=3)
+        self.assertGreater(plan.seek, 1.0)
+
+    def test_lossless_plan_aligns_to_keyframe(self):
+        ffmpeg.copy_seek_start = self._retreat
+        plan = smartcut.lossless_plan(Path("x.mkv"), self.info, 1.4, 3.0)
+        self.assertEqual(plan.mode, "copy")
+        self.assertAlmostEqual(plan.start, 1.0, places=3)
+        self.assertGreater(plan.seek, 1.0)
+        self.assertIn("关键帧", plan.reason)
+
+    def test_lossless_plan_without_keyframes_keeps_start(self):
+        ffmpeg.read_keyframes = lambda *a, **k: []
+        plan = smartcut.lossless_plan(Path("x.mkv"), self.info, 1.4, 3.0)
+        self.assertAlmostEqual(plan.start, 1.4, places=3)
+        self.assertIsNone(plan.seek)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

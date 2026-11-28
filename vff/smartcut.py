@@ -33,6 +33,7 @@ class Plan:
     estimate_seconds: float = 0.0
     encoder: str = ""
     bitrate: int = 0
+    seek: float | None = None          # 主体复制用的 -ss 请求时刻（实测落点 = start/head_end）
     extra: dict = field(default_factory=dict)
 
     @property
@@ -52,6 +53,52 @@ def needs_normalize(info: MediaInfo, src: Path) -> bool:
     return abs(info.start_time) > 0.05
 
 
+def _keyframes_near(path: Path, t_abs: float, ahead: float = 120.0) -> list[float]:
+    """取 t 附近的关键帧（先窄后宽，不扫全片）。"""
+    keyframes = ffmpeg.read_keyframes(path, max(0.0, t_abs - 90.0), t_abs + ahead)
+    if not keyframes:
+        keyframes = ffmpeg.read_keyframes(path, max(0.0, t_abs - 600.0),
+                                          t_abs + max(ahead, 600.0))
+    return keyframes
+
+
+# 探测不可用（拿不到 pts）时返回这个，调用方好和"找不到精确落点"区分开
+NO_PROBE = object()
+
+
+def copy_gap(keyframes, key_abs: float) -> float:
+    """关键帧到下一个关键帧之间的余量（秒）。
+
+    `-ss` 请求点要落在这一段里，`-copyts` 之后 `-to` 再按源时间戳截断，
+    所以请求点可以越过出点，不影响结果。
+    """
+    nxt = next((k for k in keyframes if k > key_abs + 1e-3), None)
+    return (nxt - key_abs) if nxt is not None else 2.0
+
+
+def copy_point(path: Path, keyframes, key_abs: float, start_abs: float,
+               end_abs: float):
+    """给关键帧 `key_abs` 找一个 `-ss` 请求时刻，让复制**真的**从它开始。
+
+    返回 ``(请求时刻, 实测落点)``；探测不可用返回 ``NO_PROBE``，
+    关键帧太密、找不到能精确落到的请求点返回 None。
+    mkv 这类容器会把请求退回上一个关键帧，所以请求点要落在它和下一个关键帧之间。
+    """
+    gap = copy_gap(keyframes, key_abs)
+    tries = ([key_abs + gap * frac for frac in (0.5, 0.8, 0.95)] if gap > 0.08
+             else [key_abs + gap * 0.5, key_abs + gap * 0.9])
+    fallback = None
+    for x in tries:
+        got = ffmpeg.copy_seek_start(path, x)
+        if got is None:
+            return NO_PROBE
+        if abs(got - key_abs) <= 5e-3:
+            return x, got
+        if fallback is None and start_abs - 5e-3 <= got < end_abs - 1e-3:
+            fallback = (x, got)
+    return fallback
+
+
 def plan(path: Path, info: MediaInfo, start_rel: float, end_rel: float,
          out: Path, exact: bool = True,
          lossless_start: float | None = None) -> Plan:
@@ -62,7 +109,9 @@ def plan(path: Path, info: MediaInfo, start_rel: float, end_rel: float,
     """
     copy_start = lossless_start if lossless_start is not None else start_rel
     result = Plan(mode="copy", start=copy_start, end=end_rel)
+    start_abs = info.absolute_time(start_rel)
     if not exact:
+        _align_copy(path, info, result)
         return result
 
     if info.video_streams != 1:
@@ -80,21 +129,36 @@ def plan(path: Path, info: MediaInfo, start_rel: float, end_rel: float,
         result.reason = "拿不到视频码率，无法匹配画质"
         return result
 
-    start_abs = info.absolute_time(start_rel)
-    keyframes = ffmpeg.read_keyframes(path, max(0.0, start_abs - 1.0), start_abs + 120.0)
-    if not keyframes:
-        keyframes = ffmpeg.read_keyframes(path, max(0.0, start_abs - 1.0), start_abs + 600.0)
+    end_abs = info.absolute_time(end_rel)
+    keyframes = _keyframes_near(path, start_abs, ahead=120.0)
     next_kf = ffmpeg.snap_after(keyframes, start_abs)
     if next_kf is None:
         result.reason = "起点之后找不到关键帧"
         return result
 
-    head_end = info.relative_time(next_kf)
-    if head_end - start_rel <= 1e-3:
+    if next_kf - start_abs <= 1e-3:
+        # 起点正好在关键帧上：无损就够准，但要实测落点，免得又退回上一个关键帧
         result.reason = "起点正好在关键帧上，不需要重编码"
+        result.start = start_rel
+        _align_copy(path, info, result)
         return result
-    if head_end >= end_rel:
-        head_end = end_rel  # 整段都在一个 GOP 里：整段重编码
+
+    head_end = info.relative_time(next_kf)
+    if head_end >= end_rel - 1e-3:
+        head_end = end_rel              # 整段在一个 GOP 里：整段重编码
+    else:
+        point = copy_point(path, keyframes, next_kf, start_abs, end_abs)
+        if point is NO_PROBE:
+            head_end = head_end        # 探测不了：沿用老写法（可能多出一点）
+        elif point is None:
+            head_end = end_rel          # 关键帧太密，落不回它：整段重编码
+        else:
+            seek_abs, real_abs = point
+            if real_abs <= start_abs + 1e-3 or real_abs >= end_abs - 1e-3:
+                head_end = end_rel      # 没有可用的落点：整段重编码
+            else:
+                head_end = info.relative_time(real_abs)
+                result.seek = info.relative_time(seek_abs)
 
     result.mode = "smart"
     result.start = start_rel
@@ -107,12 +171,52 @@ def plan(path: Path, info: MediaInfo, start_rel: float, end_rel: float,
     return result
 
 
+def _align_copy(path: Path, info: MediaInfo, result: Plan) -> None:
+    """无损计划补上"实测落点"：输出真的从 `result.start` 开始，不多出前面的内容。"""
+    target_abs = info.absolute_time(result.start)
+    keyframes = _keyframes_near(path, target_abs, ahead=5.0)
+    key = ffmpeg.snap_before(keyframes, target_abs)
+    if key is None or abs(key - target_abs) > 1e-2:
+        return
+    point = copy_point(path, keyframes, key, target_abs,
+                       info.absolute_time(result.end))
+    if point is None or point is NO_PROBE:
+        return
+    seek_abs, real_abs = point
+    result.start = info.relative_time(real_abs)
+    result.seek = info.relative_time(seek_abs)
+
+
+def lossless_plan(path: Path, info: MediaInfo, start_rel: float,
+                  end_rel: float) -> Plan:
+    """无损（关键帧对齐）计划：起点吸附到前一个关键帧，并实测精确落点。"""
+    start_abs = info.absolute_time(start_rel)
+    keyframes = _keyframes_near(path, start_abs, ahead=5.0)
+    snapped = ffmpeg.snap_before(keyframes, start_abs)
+    start = info.relative_time(snapped) if snapped is not None else start_rel
+    result = Plan(mode="copy", start=start, end=end_rel)
+    if snapped is not None:
+        _align_copy(path, info, result)
+    early = start_rel - result.start
+    if early > 1e-3:
+        result.reason = f"无损只能从关键帧开始（早 {early:.2f} 秒）"
+    return result
+
+
+def _copy_args(src: Path, info: MediaInfo, start_rel: float, end_rel: float,
+               seek: float | None, out: Path) -> list[str]:
+    """复制一段：实测到落点就用精确写法，测不出来退回老写法（可能多带一点）。"""
+    if seek is None:
+        return ffmpeg.build_export_args(src, start_rel, end_rel - start_rel, out)
+    return ffmpeg.build_copy_args(src, info, start_rel, end_rel, seek, out)
+
+
 def build_stages(src: Path, info: MediaInfo, out: Path, cut_plan: Plan):
     """返回 (stages, temp_paths)。stages 直接喂给 Job。"""
     if cut_plan.mode != "smart" or cut_plan.head_end is None:
         return ([{
-            "args": ffmpeg.build_export_args(src, cut_plan.start,
-                                             cut_plan.duration, out),
+            "args": _copy_args(src, info, cut_plan.start, cut_plan.end,
+                               cut_plan.seek, out),
             "duration": cut_plan.duration,
             "label": "复制",
         }], [])
@@ -138,8 +242,8 @@ def build_stages(src: Path, info: MediaInfo, out: Path, cut_plan: Plan):
     if cut_plan.end - cut_plan.head_end > 0.001:
         tail_dur = cut_plan.end - cut_plan.head_end
         stages.append({
-            "args": ffmpeg.build_export_args(src, cut_plan.head_end, tail_dur,
-                                             tail_path),
+            "args": _copy_args(src, info, cut_plan.head_end, cut_plan.end,
+                               cut_plan.seek, tail_path),
             "duration": tail_dur,
             "label": f"复制主体 {tail_dur:.2f}s",
         })

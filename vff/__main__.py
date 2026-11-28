@@ -340,7 +340,8 @@ def cmd_export(src: Path, start_rel: float, end_rel: float, out: Path | None,
                 out.unlink(missing_ok=True)
             except OSError:
                 pass
-            copy = smartcut.Plan(mode="copy", start=lossless_start, end=end_rel)
+            copy = smartcut.lossless_plan(src, info, start_rel, end_rel)
+            copy.reason = why
             stages, temp_paths = smartcut.build_stages(src, info, out, copy)
             done = 0.0
             total = sum(s["duration"] for s in stages) or 0.0

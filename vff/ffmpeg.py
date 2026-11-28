@@ -679,6 +679,81 @@ def build_export_args(src: Path, start_rel: float, duration: float, out: Path,
     return args
 
 
+def build_copy_args(src: Path, info: MediaInfo, start_rel: float, end_rel: float,
+                    seek_rel: float, out: Path) -> list[str]:
+    """无损复制 ``[start_rel, end_rel)``，起点用**实测出来的**落点。
+
+    `-ss` 放在 `-i` 前时，ffmpeg 对"复制"不会丢掉定位点到目标之间的那段
+    （文档原话：stream copy 时这段会被保留）。mkv 这类容器还会再退到**上一个**
+    关键帧。于是 `-ss 3.0` 可能从 1.5s 就开始写，导出片头多出一段本不该有的画面。
+
+    这里改成：
+      * `-ss seek_rel` 只是"请 ffmpeg 从这里附近开始读"（实测落点 = start_rel）；
+      * `-copyts` 保留源时间戳，`-to`（绝对 pts）按源时间戳停；
+      * `-output_ts_offset -start_abs` 把起点拉回 0，拼接时才不会错位。
+    """
+    end_abs = info.absolute_time(end_rel)
+    start_abs = info.absolute_time(start_rel)
+    return ["-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
+            "-ss", f"{max(0.0, seek_rel):.6f}", "-copyts",
+            "-i", str(src),
+            "-to", f"{max(0.0, end_abs):.6f}",
+            "-map", "0:v?", "-map", "0:a?",
+            "-c", "copy",
+            "-output_ts_offset", f"{-start_abs:.6f}",
+            "-y", str(out)]
+
+
+def build_seek_probe_args(path: Path, t: float) -> list[str]:
+    """实测「`-ss` + 复制」到底从哪一帧开始：只读一个包，很便宜。"""
+    return ["-hide_banner", "-loglevel", "error",
+            "-ss", f"{max(0.0, t):.6f}", "-copyts",
+            "-i", str(path), "-map", "0:v:0", "-c", "copy",
+            "-frames:v", "1", "-f", "framemd5", "-"]
+
+
+def parse_framemd5_pts(text: str) -> float | None:
+    """取 framemd5 第一行数据的 pts（按文件头的 ``#tb`` 换算成秒）。"""
+    scale = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("#tb "):
+            try:
+                num, den = line.split(":", 1)[1].strip().split("/")
+                scale = float(num) / float(den)
+            except (ValueError, ZeroDivisionError):
+                scale = None
+            continue
+        if not line or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3 or not scale:
+            return None
+        try:
+            return int(parts[2]) * scale
+        except ValueError:
+            return None
+    return None
+
+
+def copy_seek_start(path: Path, t: float, timeout: float = 30) -> float | None:
+    """复制模式实测落点（源时间轴上的 pts，秒）；探测不了返回 None。
+
+    mp4 这类带精确索引的容器就是 `t` 本身；mkv 往往退回上一个关键帧。
+    （导出前都会先把 start_time != 0 的素材转封装，所以这里相对/绝对一致。）
+    """
+    if Tools.ffmpeg is None:
+        return None
+    try:
+        result = run_hidden([str(Tools.ffmpeg)] + build_seek_probe_args(path, t),
+                            timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_framemd5_pts(result.stdout.decode("utf-8", "replace"))
+
+
 # --------------------------------------------------------------------------- #
 # 智能切割（只重编码"起点 → 下一个关键帧"）
 # --------------------------------------------------------------------------- #

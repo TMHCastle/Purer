@@ -2425,10 +2425,12 @@ class TrackPage(QWidget):
         cut = smartcut.plan(src, info, start_rel, end_rel, out, exact=exact,
                             lossless_start=lossless_start)
         if cut.mode != "smart":
-            cut = smartcut.Plan(mode="copy", start=lossless_start, end=end_rel,
-                                reason=cut.reason)
-        if exact and cut.mode != "smart" and not self.quiet:
-            self.side.set_export_text(f"精确模式不可用（{cut.reason}），已改用无损…")
+            reason = cut.reason
+            cut = smartcut.lossless_plan(src, info, start_rel, end_rel)
+            cut.reason = reason or cut.reason
+            if exact and not self.quiet:
+                self.side.set_export_text(
+                    f"精确模式不可用（{cut.reason}），已改用无损…")
 
         stages, temp = smartcut.build_stages(src, info, out, cut)
         job = Job(stages=stages, label=f"导出 {out.name}")
@@ -2440,6 +2442,7 @@ class TrackPage(QWidget):
             "expected": cut.duration,
             "junction": cut.head_duration if cut.mode == "smart" else None,
             "lossless_start": lossless_start,
+            "start": start_rel,
             "end": end_rel,
             "src": src,
             "info": info,
@@ -2468,7 +2471,9 @@ class TrackPage(QWidget):
             self.exp_out.unlink(missing_ok=True)
         except OSError:
             pass
-        copy = smartcut.Plan(mode="copy", start=ctx["lossless_start"], end=ctx["end"])
+        copy = smartcut.lossless_plan(ctx["src"], ctx["info"], ctx["start"],
+                                      ctx["end"])
+        copy.reason = reason
         stages, temp = smartcut.build_stages(ctx["src"], ctx["info"], self.exp_out, copy)
         ctx.update({"cut": copy, "temp": temp, "expected": copy.duration,
                     "junction": None, "fallback": True, "reason": reason})
@@ -2666,8 +2671,10 @@ class TrackPage(QWidget):
             self._batch_advance()
             return
         if cut.mode != "smart":
-            cut = smartcut.Plan(mode="copy", start=lossless, end=item["t_end"],
-                                reason=cut.reason)
+            reason = cut.reason
+            cut = smartcut.lossless_plan(batch["src"], batch["info"],
+                                         item["t_in"], item["t_end"])
+            cut.reason = reason or cut.reason
         item["lossless"] = lossless
         item["cut"] = cut
         item["fallback"] = False
@@ -2731,8 +2738,14 @@ class TrackPage(QWidget):
             item["out"].unlink(missing_ok=True)
         except OSError:
             pass
-        item["cut"] = smartcut.Plan(mode="copy", start=item["lossless"],
-                                    end=item["t_end"])
+        batch = self._batch
+        if batch is not None:
+            item["cut"] = smartcut.lossless_plan(batch["src"], batch["info"],
+                                                 item["t_in"], item["t_end"])
+            item["cut"].reason = reason
+        else:
+            item["cut"] = smartcut.Plan(mode="copy", start=item["lossless"],
+                                        end=item["t_end"])
         item["fallback"] = True
         item["reason"] = reason
         self._batch_submit(item)

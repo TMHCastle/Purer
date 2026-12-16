@@ -135,7 +135,7 @@ class StripGuides(QWidget):
     """浮在标签栏上的一层薄片：只画上下两条浅灰引导线。
 
     为什么不用 QTabWidget.paintEvent：QTabBar 是子控件，会在父控件之后绘制，
-    它自己那块底色+基准线会把父控件画的线盖掉（左边红绿灯那块又盖不到，
+    它自己那块底色+基准线会把父控件画的线盖掉（左边缓存图标那块又盖不到，
     于是变成「左边有线、标签上没线」）。放在最上层、且对鼠标透明，才稳定。
     """
 
@@ -158,10 +158,15 @@ class TabStrip(QTabWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._corner_badge = None
         self.setTabBar(StateTabBar(self))       # 必须在添加标签之前装
         self.guides = StripGuides(self)
         self.guides.raise_()
         self.tabBar().installEventFilter(self)
+        self._sync_guides()
+
+    def set_corner_badge(self, badge):
+        self._corner_badge = badge
         self._sync_guides()
 
     def _sync_guides(self):
@@ -171,6 +176,8 @@ class TabStrip(QTabWidget):
         self.guides.setGeometry(0, bar.geometry().top(),
                                 self.width(), max(1, bar.height()))
         self.guides.raise_()
+        if self._corner_badge is not None:
+            self._corner_badge.recenter_in_bar()
 
     def resizeEvent(self, event):             # noqa: N802
         super().resizeEvent(event)
@@ -291,9 +298,10 @@ class MainWindow(FramelessWindow):
         bar_palette.setColor(QPalette.Light, QColor(BG))
         bar_palette.setColor(QPalette.Midlight, QColor(BG))
         tab_bar.setPalette(bar_palette)
-        # 缓存红绿灯：蓝色「未缓存」时点一下即可手动保存这一页（旧版功能恢复）
+        # 缓存状态图标：蓝色「未缓存」时点一下即可手动保存这一页（旧版功能恢复）
         self.cache_badge = CacheBadge(self.tabs)
         self.cache_badge.clicked.connect(self._on_cache_badge_clicked)
+        self.tabs.set_corner_badge(self.cache_badge)
         self.tabs.setCornerWidget(self.cache_badge, Qt.TopLeftCorner)
         self._tab_states: list[str] = []
         self.stack.addWidget(self.empty)
@@ -948,14 +956,7 @@ class MainWindow(FramelessWindow):
         if badge is None:
             return
         page = self.tabs.currentWidget() if self.tabs.count() else None
-        state = self.page_cache_state(page)
-        tips = {
-            "loading": "正在抽帧 / 加载缓存…",
-            "ready": "图墙已加载，但还没保存缓存\n点这里保存（下次打开直接加载）",
-            "saved": "这一份图墙已经保存到缓存\n下次打开同一个视频会直接加载",
-            "none": "当前没有可保存的缓存",
-        }
-        badge.set_state(state, tips.get(state, ""))
+        badge.set_state(self.page_cache_state(page))
 
     def _on_cache_badge_clicked(self):
         page = self.tabs.currentWidget() if self.tabs.count() else None
@@ -1431,7 +1432,7 @@ class MainWindow(FramelessWindow):
             QMessageBox.information(
                 self, "从缓存导入",
                 "还没有保存过缓存。\n\n"
-                "打开视频后，标签页左边的红绿灯变成蓝色时点一下就能保存。")
+                "打开视频后，标签页左边的缓存图标变成蓝色时点一下就能保存。")
             return
         CacheImportDialog(self, self.cache_store, self.open_cached_entry).exec()
 

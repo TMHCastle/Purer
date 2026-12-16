@@ -42,7 +42,7 @@ from vff import ffmpeg  # noqa: E402
 from vff.config import APP_VERSION  # noqa: E402
 from vff.ffmpeg import Tools  # noqa: E402
 from vff.ui.main_window import MainWindow  # noqa: E402
-from vff.ui.style import OK, TAB_GUIDE, WARN, apply_theme  # noqa: E402
+from vff.ui.style import ACCENT, DANGER, OK, TAB_GUIDE, WARN, apply_theme  # noqa: E402
 from vff.ui.widgets import LANE_H  # noqa: E402
 from vff.update import CheckResult  # noqa: E402
 
@@ -323,6 +323,17 @@ def main() -> int:
               and bar.state_of(0) == "loading",
               f"{win.page_cache_state(win.tabs.widget(0))} / {bar.state_of(0)}")
         app.processEvents()
+        check("cache badge is icon-only",
+              win.cache_badge.width() <= 32 and win.cache_badge.height() <= 32,
+              f"{win.cache_badge.width()}x{win.cache_badge.height()}")
+        check("cache badge is centered in tab strip",
+              abs(win.cache_badge.geometry().center().y()
+                  - bar.geometry().center().y()) <= 1,
+              f"badge={win.cache_badge.geometry().getRect()} "
+              f"bar={bar.geometry().getRect()}")
+        check("cache badge loading icon is red",
+              win.cache_badge.icon_color() == DANGER,
+              win.cache_badge.icon_color())
         shot = win.grab().toImage()
 
         def _hex(x: int, y: int) -> str:
@@ -370,8 +381,9 @@ def main() -> int:
         check("tab state is ready (blue) after load",
               win.page_cache_state(page2) == "ready" and bar.state_of(2) == "ready",
               f"{win.page_cache_state(page2)} / {bar.state_of(2)}")
-        check("cache badge shows ready", win.cache_badge.state_name() == "ready",
-              win.cache_badge.state_name())
+        check("cache badge shows ready", win.cache_badge.state_name() == "ready"
+              and win.cache_badge.icon_color() == ACCENT,
+              f"{win.cache_badge.state_name()} {win.cache_badge.icon_color()}")
         blue = tab_fill(2)
         check("uncached tab is tinted blue",
               blue.blue() - blue.red() >= 12,
@@ -384,8 +396,9 @@ def main() -> int:
               and win.cache_store.has(page2.cache_digest()),
               win.page_cache_state(page2))
         check("cache badge turns saved",
-              win.cache_badge.state_name() == "saved",
-              win.cache_badge.state_name())
+              win.cache_badge.state_name() == "saved"
+              and win.cache_badge.icon_color() == OK,
+              f"{win.cache_badge.state_name()} {win.cache_badge.icon_color()}")
         green = tab_fill(2)
         check("cached tab is tinted green",
               green.green() - green.red() >= 10

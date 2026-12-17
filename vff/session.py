@@ -87,7 +87,7 @@ def sanitize_segment(raw) -> dict | None:
         return None
     if t_in < 0 or t_end <= t_in:
         return None
-    return {"t_in": round(t_in, 4), "t_end": round(t_end, 4),
+    return {"t_in": round(t_in, 6), "t_end": round(t_end, 6),
             "name": str(raw.get("name") or "")[:MAX_NAME]}
 
 

@@ -832,6 +832,10 @@ def build_smart_head_args(src: Path, start_rel: float, duration: float, out: Pat
       * 码率按源码率给，不要用 crf（和后面 copy 的段落画质/体积才接近）。
     """
     args = ["-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
+            # 必须和复制段保持同一像素方向：带旋转元数据的手机视频如果让
+            # ffmpeg 自动旋转，头段会被转成竖屏、尾段还是原始横屏，拼接后
+            # 分辨率会在中段突变（开头一段和后面方向不一致）。
+            "-noautorotate",
             # -t 必须放 -i 前面（作为"只读这么多"的输入限制）：
             # 放到后面时，遇到时间戳不是从 0 开始的容器（.ts/.mts），
             # ffmpeg 会按输出时间戳判断，结果一帧都写不出来（空文件）。

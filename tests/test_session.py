@@ -129,6 +129,13 @@ class TestSessionFile(unittest.TestCase):
         self.assertEqual(len(tab["exports"]), 1)
         self.assertEqual(tab["exports"][0]["path"], "D:/out/b.mp4")
 
+    def test_segment_times_keep_microseconds(self):
+        # 23.976fps 的帧时间不能截成 4 位小数，否则导出起点会进位到下一毫秒
+        exact = 259 * 1001 / 24000          # 10.802458333...
+        tab = session.sanitize({"tabs": [_tab(
+            segments=[{"t_in": exact, "t_end": 55.6389, "name": "s"}])]})["tabs"][0]
+        self.assertAlmostEqual(tab["segments"][0]["t_in"], exact, places=6)
+
     def test_ranges_roundtrip(self):
         tab = session.sanitize({"tabs": [_tab(
             ranges=[{"in": 10, "out": 20, "color": 3},

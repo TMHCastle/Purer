@@ -590,8 +590,8 @@ class TrackPage(QWidget):
         return {
             "version": 1,
             "segments": [
-                {"t_in": round(float(s["t_in"]), 4),
-                 "t_end": round(float(s["t_end"]), 4),
+                {"t_in": round(float(s["t_in"]), 6),
+                 "t_end": round(float(s["t_end"]), 6),
                  "name": str(s.get("name") or "")}
                 for s in self.segments],
             "range": {"in": self.in_frame, "out": self.out_frame},
@@ -647,6 +647,13 @@ class TrackPage(QWidget):
                 t_end = float(item.get("t_end"))
             except (TypeError, ValueError):
                 continue
+            if t_end <= t_in:
+                continue
+            # 旧缓存里时间只保留 4 位小数；导出时按帧号换算的 -ss 可能因此进位
+            # 到下一毫秒，跳过所选第一帧。恢复到帧栅格上，把起点还原到那一帧。
+            if fps > 0:
+                t_in = round(t_in * fps) / fps
+                t_end = round(t_end * fps) / fps
             if t_end <= t_in:
                 continue
             segments.append({"t_in": t_in, "t_end": t_end,

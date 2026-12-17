@@ -277,6 +277,33 @@ class TestCopySeekPoint(unittest.TestCase):
         self.assertAlmostEqual(plan.start, 1.4, places=3)
         self.assertIsNone(plan.seek)
 
+    def test_verify_allows_copy_tail_overrun(self):
+        """复制尾段带的 B 帧重排余量（HEVC 实测约 0.5s）不能当成时长错误。"""
+        original = ffmpeg.probe
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "o.mkv"
+                out.write_bytes(b"0" * 4096)
+
+                def fake_probe(_path, duration=45.30):
+                    return MediaInfo(Path(_path), duration, 23.976, 1920, 1080, 0)
+
+                ffmpeg.probe = fake_probe
+                ok, why = smartcut.verify(out, 44.84, 1 / 23.976)
+                self.assertTrue(ok, why)
+
+                ffmpeg.probe = lambda _path: fake_probe(_path, 44.0)   # 太短仍拒绝
+                ok2, why2 = smartcut.verify(out, 44.84, 1 / 23.976)
+                self.assertFalse(ok2)
+                self.assertIn("时长不符", why2)
+
+                ffmpeg.probe = lambda _path: fake_probe(_path, 47.0)   # 长得离谱仍拒绝
+                ok3, why3 = smartcut.verify(out, 44.84, 1 / 23.976)
+                self.assertFalse(ok3)
+                self.assertIn("时长超出", why3)
+        finally:
+            ffmpeg.probe = original
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

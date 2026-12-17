@@ -268,6 +268,14 @@ class TestArgBuilders(unittest.TestCase):
         self.assertEqual(args[args.index("-ss") + 1], "0.000000")
         self.assertEqual(args[args.index("-t") + 1], "0.001000")
 
+    def test_smart_head_keeps_source_orientation(self):
+        # 带旋转元数据的素材：头段重编码不能自动旋转，否则和原样复制的尾段方向不一致
+        from vff.media import MediaInfo
+        info = MediaInfo(Path("a.mp4"), 10, 30, 320, 240, 300, codec="h264")
+        args = ffmpeg.build_smart_head_args(Path("a.mp4"), 1.0, 0.5, Path("h.mp4"),
+                                            info, 1_000_000, "libx264")
+        self.assertIn("-noautorotate", args[:args.index("-i")])
+
     def test_keyframe_and_packet_ranges(self):
         kf = ffmpeg.build_keyframes_args(Path("a.ts"), 3.0, 9.5)
         self.assertLess(kf.index("-skip_frame"), kf.index("-i"))

@@ -276,8 +276,15 @@ def verify(out: Path, expected_duration: float, frame_duration: float = 0.04,
         return False, "输出时长为 0"
 
     tolerance = max(0.45, frame_duration * 3)
-    if abs(info.duration - expected_duration) > tolerance:
+    # 尾部是流复制：B 帧重排会把出点之后的参考帧（带更晚的 PTS）一起带进来，
+    # HEVC 10bit 素材实测会多出约 0.5 秒（只有两三帧，但时间戳跨了重排窗口）。
+    # 只卡"太短"和"长得离谱"，不要因为这点正常余量把精确切割误判成失败。
+    overrun = max(1.0, frame_duration * 30)
+    if info.duration < expected_duration - tolerance:
         return False, (f"时长不符（{info.duration:.2f}s，期望 "
+                       f"{expected_duration:.2f}s）")
+    if info.duration > expected_duration + overrun:
+        return False, (f"时长超出（{info.duration:.2f}s，期望约 "
                        f"{expected_duration:.2f}s）")
 
     # 拼缝附近解一小段：能暴露花屏/坏帧
